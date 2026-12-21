@@ -1600,7 +1600,7 @@ ACT.bkPurgeDemo=async()=>{need('backup','A');if(S.user.role!=='superadmin')throw
 /* ============ PJ-SUPABASE v1 — serveur réel (Supabase) à la place du serveur simulé ============
    Additif : si la clé ci-dessous est vide, l'application fonctionne exactement comme avant (mode local).
    Seules la clé PUBLIQUE (sb_publishable_… / anon) et l'URL du projet vont ici. Jamais la clé secrète. */
-const PJ_SB_CONFIG={url:'https://eddkznazldarsuyyumjq.supabase.co',key:''};
+const PJ_SB_CONFIG={url:'https://eddkznazldarsuyyumjq.supabase.co',key:'sb_publishable_8F0ZQY8rASHmUNhalHzlMw_z9bMB1ML'};
 const PJSB=(function(){
   const CFG=PJ_SB_CONFIG;
   const on=()=>!!(CFG.url&&CFG.key);
