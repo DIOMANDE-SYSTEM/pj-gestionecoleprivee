@@ -1659,7 +1659,33 @@ const PJSB=(function(){
       if(S.route==='sync'&&typeof render==='function'&&!document.querySelector('.modal,.mbk'))render();
       return{n,c,rej,err:lastErr}})();
     const r=await busy;busy=null;if(again){again=false;setTimeout(sync,60)}return r}
-  const api={on,call,sync,pullAll,tok,err:()=>lastErr,
+  /* reprise de l'ancienne base locale de cet appareil vers le serveur (superadministrateur) */
+  async function migrate(){
+    const pre=await Store.get('cloud_pre_sb'),pdb=await Store.get('db_pre_sb');
+    if(!pre||!pre.data)throw new Error("Aucune ancienne base locale trouvée sur cet appareil. Faites cette opération depuis l'ordinateur/navigateur où les données avaient été saisies, après y avoir ouvert la nouvelle version.");
+    await pullAll();
+    const src={},add=(c,r)=>{if(r&&r.id&&!r._del&&!(src[c]&&src[c][r.id]))(src[c]=src[c]||{})[r.id]=r};
+    for(const[c,m]of Object.entries(pre.data))for(const r of Object.values(m||{}))add(c,r);
+    for(const[c,m]of Object.entries(pdb||{}))for(const r of Object.values(m||{}))add(c,r);
+    const srv=(c,k)=>{const o={};for(const r of Object.values(CLOUD.data[c]||{}))if(!r._del&&r[k]!=null)o[String(r[k]).trim().toLowerCase()]=r.id;return o};
+    const R=[['utilisateurs','login'],['annees','libelle'],['etablissements','code'],['drenaet','nom'],['fondateurs','nom'],['regions','nom']];
+    const map=new Map(),skip=new Set();
+    for(const[c,k]of R){const idx=srv(c,k);for(const r of Object.values(src[c]||{})){const t=idx[String(r[k]).trim().toLowerCase()];if(t){skip.add(c+'|'+r.id);if(t!==r.id)map.set(r.id,t)}}}
+    const ORD=['regions','drenaet','fondateurs','annees','etablissements','utilisateurs'];
+    const colls=[...ORD.filter(c=>src[c]),...Object.keys(src).filter(c=>!ORD.includes(c)).sort()];
+    const ops=[];
+    for(const c of colls)for(const r of Object.values(src[c])){
+      if(skip.has(c+'|'+r.id))continue;
+      let t=JSON.stringify(r);for(const[o,n]of map)t=t.split('"'+o+'"').join('"'+n+'"');
+      const d=JSON.parse(t);d._v=0;ops.push({op_id:uid(),coll:c,id:d.id,type:'create',payload:d,base_v:0})}
+    let sent=0,already=0,rej=[];
+    for(let i=0;i<ops.length;i+=80){
+      const res=await call('pj_push',{p_token:tok(),p_ops:ops.slice(i,i+80),p_journal:[]});
+      const by=new Map(ops.slice(i,i+80).map(o=>[o.op_id,o]));
+      for(const r of res.results||[]){if(r.status==='synchronise')sent++;else if(r.status==='conflit')already++;else rej.push((by.get(r.op_id)||{}).coll+' : '+r.reason)}}
+    await pullAll();
+    return{total:ops.length,sent,already,rej,remap:map.size}}
+  const api={on,call,sync,pullAll,migrate,tok,err:()=>lastErr,
     boot(){if(!META.sb_init||!tok())META.session=null},
     async login(login,pw,orig){
       const h=await pwHash(login,pw||'');let r;
@@ -1691,8 +1717,15 @@ if(PJSB.on()){
   if(MODS.sync){const _r=MODS.sync.render;MODS.sync.render=function(){let h=_r.apply(this,arguments);
     h=h.replace('Base centrale (simulée localement)','Base centrale Supabase (PostgreSQL)').replace(/<div class="card"><h3>Outils de test \(recette §14\)<\/h3>[\s\S]*?<\/div><\/div>/,'');
     const e=PJSB.err();if(e&&!e.net)h+=`<div class="alert al-w">Dernière erreur de synchronisation : ${esc(e.message)}</div>`;
+    if(S.user.role==='superadmin')h+=`<div class="card"><h3>Reprise des anciennes données</h3><p class="muted small">Si des données avaient été saisies sur cet appareil avant le passage à Supabase, envoyez-les au serveur (une seule fois, depuis l'appareil concerné).</p><div class="mfoot" style="justify-content:flex-start">${btn('Envoyer les données de cet appareil vers Supabase','sbMig','','')}</div></div>`;
     if(!PJSB.tok())h+=`<div class="alert al-w">Non connecté au serveur : déconnectez-vous puis reconnectez-vous (avec Internet) pour envoyer vos saisies en attente.</div>`;return h}}
   {const _sl=showLogin;showLogin=function(msg){_sl(msg);const x=document.querySelector('.ldb span');if(x)x.textContent='🗄 Base de données : Supabase (PostgreSQL) — connexion sécurisée'}}
+  ACT.sbMig=async()=>{if(S.user.role!=='superadmin')throw new Error('Réservé au super administrateur');needOnline('Reprise des données');
+    if(!PJSB.tok())throw new Error('Non connecté au serveur : déconnectez-vous puis reconnectez-vous');
+    if(!await askConfirm("Envoyer vers Supabase les données saisies auparavant sur cet appareil (établissements, comptes, élèves, notes…) ? Les éléments déjà présents sur le serveur ne sont pas dupliqués. Opération sans danger : vous pouvez la relancer."))return;
+    const r=await PJSB.migrate();_pull();invalidate();
+    toast(`Reprise terminée : ${r.sent} envoyée(s), ${r.already} déjà présente(s), ${r.rej.length} refusée(s)`,r.rej.length?'err':'ok');
+    if(r.rej.length)console.warn('Reprise : refus',r.rej);render()};
   setInterval(()=>{if(S.user&&PJSB.tok()&&isOnline())PJSB.sync()},120000);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden&&S.user&&PJSB.tok()&&isOnline())PJSB.sync()});
 }
