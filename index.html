@@ -1573,7 +1573,7 @@ ACT.bkPurgeDemo=async()=>{need('backup','A');if(S.user.role!=='superadmin')throw
   /* migration : application vierge — retire les données de démonstration d'une base créée par une version antérieure */
   if(cl&&!META.mig_vierge){try{await purgeDemoAll()}catch(e){console.warn('purge démo',e)}}
   /* migration : garantit la présence des comptes réels sur une base locale créée par une version antérieure */
-  try{const U=(CLOUD.data.utilisateurs=CLOUD.data.utilisateurs||{});const et0=Object.values(CLOUD.data.etablissements||{}).sort((a,b)=>(a.code||'').localeCompare(b.code||''))[0];
+  if(window.PJSB&&window.PJSB.on()){window.PJSB.boot()}else try{const U=(CLOUD.data.utilisateurs=CLOUD.data.utilisateurs||{});const et0=Object.values(CLOUD.data.etablissements||{}).sort((a,b)=>(a.code||'').localeCompare(b.code||''))[0];
     const REAL=[['admin','DIOMANDE Yaya','superadmin','21fc876a8dfbc61722ee0a6fc50efb947542250dbae8cd24655ae811d4db20f9',{}],['diomande','DIOMANDE Yaya','superadmin','d357bf4cefc5db491f2b0c1291a9fe75ff20ed37f8da3cdf9b0cfd57a84fbc08',{}],['directeur','Directeur des études','directeur','f514470a1c7dd3dc8ba7f75bbfeb288fec77660190da1ab2aabf69fe51304854',et0?{etab_id:et0.id}:{}]];let ch=false;
     const LOC=(typeof col==='function')?col('utilisateurs'):{};
     if(!META.mig_real2){for(const[l,,,hash]of REAL){for(const src of [U,LOC])for(const u of Object.values(src))if(u.login===l&&u.hash!==hash){u.hash=hash;u.actif=true;u._v=(u._v||1)+1;ch=true}if(META.fails)delete META.fails[l]}META.mig_real2=1;ch=true}
@@ -1596,6 +1596,107 @@ ACT.bkPurgeDemo=async()=>{need('backup','A');if(S.user.role!=='superadmin')throw
   if(S.user)render();else showLogin();
   window.__ready=true;
 })();
+
+/* ============ PJ-SUPABASE v1 — serveur réel (Supabase) à la place du serveur simulé ============
+   Additif : si la clé ci-dessous est vide, l'application fonctionne exactement comme avant (mode local).
+   Seules la clé PUBLIQUE (sb_publishable_… / anon) et l'URL du projet vont ici. Jamais la clé secrète. */
+const PJ_SB_CONFIG={url:'https://eddkznazldarsuyyumjq.supabase.co',key:''};
+const PJSB=(function(){
+  const CFG=PJ_SB_CONFIG;
+  const on=()=>!!(CFG.url&&CFG.key);
+  const tok=()=>(META.sb&&META.sb.tok)||null;
+  const setTok=(t,uid)=>{META.sb=Object.assign(META.sb||{},{tok:t,uid:uid||(META.sb&&META.sb.uid)||null});persistSoon()};
+  let busy=null,again=false,lastErr=null;
+  const hdr=()=>{const h={'apikey':CFG.key,'Content-Type':'application/json'};if(/^eyJ/.test(CFG.key))h.Authorization='Bearer '+CFG.key;return h};
+  async function call(fn,args){
+    const ac=new AbortController(),to=setTimeout(()=>ac.abort(),45000);let r;
+    try{r=await fetch(CFG.url.replace(/\/$/,'')+'/rest/v1/rpc/'+fn,{method:'POST',headers:hdr(),body:JSON.stringify(args||{}),signal:ac.signal})}
+    catch(e){const x=new Error('Serveur injoignable');x.net=true;throw x}finally{clearTimeout(to)}
+    let j=null;try{j=await r.json()}catch(e){}
+    if(!r.ok){const x=new Error((j&&(j.message||j.hint))||('Erreur serveur '+r.status));x.code=j&&j.code;x.auth=!!(j&&j.code==='PJ401');x.status=r.status;throw x}
+    return j}
+  /* première utilisation du serveur sur cet appareil : on garde une copie de l'ancienne base locale puis on repart d'un miroir propre */
+  async function firstInit(){
+    if(META.sb_init)return;
+    try{await Store.set('cloud_pre_sb',CLOUD);await Store.set('db_pre_sb',DB);await Store.set('queue_pre_sb',QUEUE)}catch(e){}
+    CLOUD={data:{},applied:{},journal:[]};DB={};QUEUE=[];IDX={};META.sb_seq=0;META.fails={};META.sb_init=nowISO();META.session=null;await persistNow()}
+  async function pullAll(){
+    let n=0,guard=0;
+    for(;;){
+      const r=await call('pj_pull',{p_token:tok(),p_since:META.sb_seq||0});
+      for(const d of (r.docs||[])){const m=CLOUD.data[d.coll]||(CLOUD.data[d.coll]={});const cur=m[d.id];if(!cur||(cur._v||0)<=(d.data._v||0)){m[d.id]=d.data;n++}}
+      META.sb_seq=r.seq||META.sb_seq||0;
+      if(!r.more||++guard>200)break}
+    if(n)persistSoon();return n}
+  async function sync(){
+    if(!on()||!tok()||!isOnline())return{n:0,c:0,rej:0,skipped:true};
+    if(busy){again=true;return busy}
+    busy=(async()=>{let n=0,c=0,rej=0;lastErr=null;
+      try{
+        for(let round=0;round<30;round++){
+          const ops=QUEUE.filter(o=>o.status==='en_attente').slice(0,100),jr=JOURNAL.filter(j=>!j.sent).slice(0,200);
+          if(!ops.length&&!jr.length)break;
+          ops.forEach(o=>o.status='en_cours');
+          let res;
+          try{res=await call('pj_push',{p_token:tok(),p_ops:ops.map(o=>({op_id:o.op_id,coll:o.coll,id:o.id,type:o.type,payload:o.payload,base_v:o.base_v})),p_journal:jr})}
+          catch(e){ops.forEach(o=>{if(o.status==='en_cours')o.status='en_attente'});throw e}
+          const by=new Map((res.results||[]).map(r=>[r.op_id,r]));
+          for(const o of ops){const r=by.get(o.op_id);
+            if(!r){o.status='en_attente';continue}
+            if(r.status==='synchronise'){o.status='synchronise';o.synced=nowISO();const loc=col(o.coll)[o.id];if(loc)loc._v=r.v;
+              (CLOUD.data[o.coll]||(CLOUD.data[o.coll]={}))[o.id]={...clone(o.payload),_v:r.v};
+              QUEUE.filter(q=>q!==o&&q.coll===o.coll&&q.id===o.id&&q.status==='en_attente').forEach(q=>q.base_v=r.v);n++}
+            else if(r.status==='conflit'){o.status='conflit';o.server=r.server;c++}
+            else{o.status='rejete';o.reason=r.reason||'Refusé par le serveur';rej++;
+              if(o.coll==='paiements'){const lc=col(o.coll)[o.id];if(lc&&(o.type==='create'||!lc._v)){lc._del=true;invalidate()}}}}
+          jr.forEach(j=>j.sent=true);
+          if(ops.length<100&&jr.length<200)break}
+        await pullAll();
+        const done=QUEUE.filter(o=>o.status==='synchronise');if(done.length>200){const rm=new Set(done.slice(0,done.length-200));QUEUE=QUEUE.filter(o=>!rm.has(o))}
+        META.lastSync=nowISO();
+      }catch(e){lastErr=e;if(e.auth){META.sb.tok=null;try{toast('Session serveur expirée : reconnectez-vous pour synchroniser','err')}catch(_){}}else if(!e.net)console.warn('PJ sync',e)}
+      persistSoon();if(typeof drawTop==='function')drawTop();
+      if(S.route==='sync'&&typeof render==='function'&&!document.querySelector('.modal,.mbk'))render();
+      return{n,c,rej,err:lastErr}})();
+    const r=await busy;busy=null;if(again){again=false;setTimeout(sync,60)}return r}
+  const api={on,call,sync,pullAll,tok,err:()=>lastErr,
+    boot(){if(!META.sb_init||!tok())META.session=null},
+    async login(login,pw,orig){
+      const h=await pwHash(login,pw||'');let r;
+      try{
+        r=await call('pj_login',{p_login:login,p_hash:h});
+        if(!r.ok&&pw&&pw!==pw.trim()){const r2=await call('pj_login',{p_login:login,p_hash:await pwHash(login,pw.trim())});if(r2.ok)r=r2}
+      }catch(e){if(e.net)return orig(login,pw);throw e}
+      if(!r.ok)throw new Error(r.error||'Identifiant ou mot de passe incorrect');
+      await firstInit();setTok(r.token,r.user_id);
+      try{await pullAll()}catch(e){if(e.net)toast('Données du serveur non récupérées : mode hors connexion','err');else throw e}
+      return orig(login,pw)}};
+  window.PJSB=api;return api})();
+if(PJSB.on()){
+  const _doLogin=doLogin,_doLogout=doLogout,_sync=syncNow,_pull=pullCloud;
+  doLogin=async function(login,pw){
+    login=(login||'').trim().toLowerCase();
+    if(!isOnline())return _doLogin(login,pw);
+    return PJSB.login(login,pw,_doLogin)};
+  doLogout=function(msg){
+    const t=PJSB.tok();
+    if(t){(async()=>{try{await PJSB.sync()}catch(e){}try{await PJSB.call('pj_logout',{p_token:t})}catch(e){}if(META.sb&&META.sb.tok===t){META.sb.tok=null;persistSoon()}})()}
+    return _doLogout(msg)};
+  syncNow=function(){PJSB.sync();return{n:0,c:0,rej:0}};
+  ACT.syncGo=async()=>{if(!isOnline())throw new Error('Hors connexion : synchronisation impossible');
+    if(!PJSB.tok())throw new Error('Non connecté au serveur : déconnectez-vous puis reconnectez-vous');
+    const r=await PJSB.sync();if(r.err&&!r.skipped){throw new Error(r.err.net?'Serveur injoignable : réessayez plus tard':r.err.message)}
+    _pull();toast(`Synchronisation : ${r.n} envoyée(s), ${r.c} conflit(s), ${r.rej} rejetée(s)`,r.c||r.rej?'err':'ok');render()};
+  ACT.pullGo=async()=>{needOnline('Récupération');if(!PJSB.tok())throw new Error('Non connecté au serveur');const n=await PJSB.pullAll();_pull();invalidate();toast(n+' enregistrement(s) mis à jour','ok');render()};
+  if(MODS.sync){const _r=MODS.sync.render;MODS.sync.render=function(){let h=_r.apply(this,arguments);
+    h=h.replace('Base centrale (simulée localement)','Base centrale Supabase (PostgreSQL)').replace(/<div class="card"><h3>Outils de test \(recette §14\)<\/h3>[\s\S]*?<\/div><\/div>/,'');
+    const e=PJSB.err();if(e&&!e.net)h+=`<div class="alert al-w">Dernière erreur de synchronisation : ${esc(e.message)}</div>`;
+    if(!PJSB.tok())h+=`<div class="alert al-w">Non connecté au serveur : déconnectez-vous puis reconnectez-vous (avec Internet) pour envoyer vos saisies en attente.</div>`;return h}}
+  {const _sl=showLogin;showLogin=function(msg){_sl(msg);const x=document.querySelector('.ldb span');if(x)x.textContent='🗄 Base de données : Supabase (PostgreSQL) — connexion sécurisée'}}
+  setInterval(()=>{if(S.user&&PJSB.tok()&&isOnline())PJSB.sync()},120000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden&&S.user&&PJSB.tok()&&isOnline())PJSB.sync()});
+}
+
 </script>
 </body>
 </html>
